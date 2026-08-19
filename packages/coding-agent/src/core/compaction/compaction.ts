@@ -202,12 +202,27 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 
 /**
  * Check if compaction should trigger based on context usage.
+ *
+ * The reserve is clamped to a quarter of the window. A flat reserve was fine
+ * while every model declared a large window, but a model can legitimately be
+ * smaller than the reserve itself: with a 12,288 token model and the default
+ * 16,384 reserve the threshold goes negative, so compaction fires on every
+ * turn and the session never progresses. Clamping puts the trigger at 75
+ * percent of such a window and leaves large windows exactly as they were.
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	if (contextWindow <= 0) return false;
-	return contextTokens > contextWindow - settings.reserveTokens;
+	const reserve = Math.min(settings.reserveTokens, Math.floor(contextWindow / 4));
+	return contextTokens > contextWindow - reserve;
 }
+
+/**
+ * Rough allowance for one image. Images cost far more than their serialized
+ * length suggests, and this is the same figure the tool-result branch has
+ * always used; naming it keeps the two call sites from drifting apart.
+ */
+const IMAGE_CHARS = 4800;
 /**
  * Estimate token count for a message using chars/4 heuristic.
  * This is conservative (overestimates tokens).
@@ -224,6 +239,9 @@ export function estimateTokens(message: AgentMessage): number {
 				for (const block of content) {
 					if (block.type === "text" && block.text) {
 						chars += block.text.length;
+					}
+					if (block.type === "image") {
+						chars += IMAGE_CHARS;
 					}
 				}
 			}
@@ -252,7 +270,7 @@ export function estimateTokens(message: AgentMessage): number {
 						chars += block.text.length;
 					}
 					if (block.type === "image") {
-						chars += 4800; // Estimate images as 4000 chars, or 1200 tokens
+						chars += IMAGE_CHARS;
 					}
 				}
 			}
