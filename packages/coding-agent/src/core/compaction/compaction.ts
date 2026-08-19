@@ -201,6 +201,27 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 }
 
 /**
+ * Scale the compaction budgets to the model actually in use.
+ *
+ * Both defaults assume a large window: a 16,384 token reserve and 20,000 tokens
+ * of retained recent history. A model may declare less context than either. Left
+ * unscaled, the trigger threshold goes negative, the cut point tries to keep
+ * more history than the window holds, and the summary request asks for more
+ * output than the model can produce, so compaction runs forever without ever
+ * bringing the session under the limit.
+ *
+ * Windows large enough for the raw values keep them untouched.
+ */
+export function effectiveCompactionSettings(settings: CompactionSettings, contextWindow: number): CompactionSettings {
+	if (contextWindow <= 0) return settings;
+	return {
+		...settings,
+		reserveTokens: Math.min(settings.reserveTokens, Math.floor(contextWindow / 4)),
+		keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(contextWindow / 2)),
+	};
+}
+
+/**
  * Check if compaction should trigger based on context usage.
  *
  * The reserve is clamped to a quarter of the window. A flat reserve was fine
@@ -213,8 +234,8 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	if (contextWindow <= 0) return false;
-	const reserve = Math.min(settings.reserveTokens, Math.floor(contextWindow / 4));
-	return contextTokens > contextWindow - reserve;
+	const effective = effectiveCompactionSettings(settings, contextWindow);
+	return contextTokens > contextWindow - effective.reserveTokens;
 }
 
 /**
@@ -597,7 +618,9 @@ export interface CompactionPreparation {
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	contextWindow = 0,
 ): CompactionPreparation | undefined {
+	const effective = effectiveCompactionSettings(settings, contextWindow);
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
 	}
@@ -622,7 +645,7 @@ export function prepareCompaction(
 
 	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
 
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, effective.keepRecentTokens);
 	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
 	if (!firstKeptEntry?.id) {
 		return undefined; // Session needs migration
@@ -707,6 +730,9 @@ export async function compact(
 		fileOps,
 		settings,
 	} = preparation;
+	// The summary budget is a fraction of the reserve, so an unscaled reserve
+	// asks a small model for more output than its entire window.
+	const effective = effectiveCompactionSettings(settings, model.contextWindow);
 	let summary: string;
 
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
@@ -715,7 +741,7 @@ export async function compact(
 				? generateSummary(
 						messagesToSummarize,
 						model,
-						settings.reserveTokens,
+						effective.reserveTokens,
 						apiKey,
 						headers,
 						signal,
@@ -727,7 +753,7 @@ export async function compact(
 			generateTurnPrefixSummary(
 				turnPrefixMessages,
 				model,
-				settings.reserveTokens,
+				effective.reserveTokens,
 				apiKey,
 				headers,
 				signal,
@@ -739,7 +765,7 @@ export async function compact(
 		summary = await generateSummary(
 			messagesToSummarize,
 			model,
-			settings.reserveTokens,
+			effective.reserveTokens,
 			apiKey,
 			headers,
 			signal,
